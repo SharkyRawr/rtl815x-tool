@@ -28,7 +28,9 @@ int rtl_diag_print_status(rtl_dev_t *dev) {
         printf("   Revision Code    : 0x%04x (%s)\n", dev->version_raw, dev->version_info->revision_str);
     else
         puts("   Revision Code    : dont know");
-    printf("   USB VID:PID      : %04x:%04x (%s %s)\n", dev->vid, dev->pid, dev->vendor_name, dev->product_name);
+    printf("   USB VID:PID      : %04x:%04x (vendor: %s, product: %s)\n", dev->vid, dev->pid,
+           dev->vendor_name[0] ? dev->vendor_name : "dont know",
+           dev->product_name[0] ? dev->product_name : "dont know");
     printf("   USB Bus Speed    : %s\n", dev->usb_speed[0] ? dev->usb_speed : "dont know");
     printf("   Hardware MAC     : %s\n", dev->mac_address[0] ? dev->mac_address : "dont know");
     printf("   macOS Interface  : %s (Driver: %s)\n", dev->bsd_name,
@@ -62,11 +64,14 @@ int rtl_diag_print_status(rtl_dev_t *dev) {
     const char *duplex_str = "N/A";
 
     uint32_t max_speed = dev->version_info->max_speed_mbps;
-    /* Report the resolved link, not the highest common advertised ability. */
+    /* The Windows family match establishes the RTL8156A status layout. */
+    bool rtl8156a = dev->version_info->family == CHIP_RTL8156A;
     if (link_up) {
-        if (max_speed >= 5000 && (phy_status & PHY_STAT_5000)) speed_str = "5.0 Gbps (5000BASE-T)";
-        else if (max_speed >= 2500 && (phy_status & PHY_STAT_2500)) speed_str = "2.5 Gbps (2500BASE-T)";
-        else if (max_speed >= 1000 && (phy_status & PHY_STAT_1000)) speed_str = "1.0 Gbps (1000BASE-T)";
+        if (!max_speed && (phy_status & (PHY_STAT_5000 | PHY_STAT_10000))) speed_str = "dont know";
+        else if (max_speed >= 10000 && (phy_status & PHY_STAT_10000)) speed_str = "10 Gbps (10GBASE-T)";
+        else if (max_speed >= 5000 && (phy_status & PHY_STAT_5000)) speed_str = "5.0 Gbps (5000BASE-T)";
+        else if ((max_speed >= 2500 || rtl8156a) && (phy_status & PHY_STAT_2500)) speed_str = "2.5 Gbps (2500BASE-T)";
+        else if ((max_speed >= 1000 || rtl8156a) && (phy_status & PHY_STAT_1000)) speed_str = "1.0 Gbps (1000BASE-T)";
         else if (phy_status & PHY_STAT_100) speed_str = "100 Mbps (100BASE-TX)";
         else if (phy_status & PHY_STAT_10) speed_str = "10 Mbps (10BASE-T)";
         else speed_str = "dont know";
@@ -94,6 +99,13 @@ int rtl_diag_print_status(rtl_dev_t *dev) {
            (rcr & 0x0008) ? "Broadcast " : "");
     printf("=================================================================\n\n");
     return 0;
+}
+
+static const char *raw_phy_word(rtl_dev_t *dev, uint16_t addr, char hex[7]) {
+    uint16_t word;
+    if (rtl_ocp_reg_read(dev, addr, &word) != 0) return "dont know";
+    snprintf(hex, 7, "0x%04x", word);
+    return hex;
 }
 
 int rtl_diag_print_phy(rtl_dev_t *dev) {
@@ -124,9 +136,8 @@ int rtl_diag_print_phy(rtl_dev_t *dev) {
         (rtl_mdio_read(dev, MII_CTRL1000, &giga_ctrl) != 0 ||
          rtl_mdio_read(dev, MII_STAT1000, &giga_stat) != 0)) return -1;
     uint16_t mg_ctrl = 0, mg_stat = 0;
-    bool multi_gig_read = max_speed >= 2500;
     bool peer_known = (bmsr & BMSR_LSTATUS) && (bmsr & BMSR_ANEGCOMPLETE);
-    if (multi_gig_read &&
+    if (max_speed >= 2500 &&
         (rtl_ocp_reg_read(dev, OCP_2500_CTRL, &mg_ctrl) != 0 ||
          rtl_ocp_reg_read(dev, OCP_2500_STAT, &mg_stat) != 0)) return -1;
 
@@ -146,9 +157,24 @@ int rtl_diag_print_phy(rtl_dev_t *dev) {
            (bmsr & BMSR_ANEGCOMPLETE) ? "Yes" : "No",
            (bmsr & BMSR_ESTATEN) ? "Yes" : "No");
 
+    if (!max_speed && dev->version_info->family == CHIP_RTL8156A) {
+        char ctrl_hex[7], stat_hex[7];
+        const char *ctrl = raw_phy_word(dev, OCP_BASE_MII + 2 * MII_CTRL1000, ctrl_hex);
+        const char *stat = raw_phy_word(dev, OCP_BASE_MII + 2 * MII_STAT1000, stat_hex);
+        puts("\n Raw PHY registers (speed capabilities unconfirmed):");
+        printf("   1000BASE-T: MII_CTRL1000=%s MII_STAT1000=%s\n", ctrl, stat);
+        ctrl = raw_phy_word(dev, OCP_2500_CTRL, ctrl_hex);
+        stat = raw_phy_word(dev, OCP_2500_STAT, stat_hex);
+        printf("   2.5GBASE-T: OCP_10GBT_CTRL=%s OCP_10GBT_STAT=%s\n", ctrl, stat);
+    }
+
     printf("\n Auto-Negotiation Advertisements:\n");
     printf("   %-22s | %-16s | %-16s\n", "Speed / Technology", "Local Adapter", "Link Partner");
     printf("  ------------------------+------------------+-------------------\n");
+    if (max_speed >= 10000)
+        printf("   %-22s | %-16s | %-16s\n", "10GBASE-T Full",
+               advertised(true, mg_ctrl & ADV_10000_FULL),
+               advertised(peer_known, mg_stat & LP_10000_FULL));
     if (max_speed >= 5000)
         printf("   %-22s | %-16s | %-16s\n", "5GBASE-T Full",
                advertised(true, mg_ctrl & ADV_5000_FULL),

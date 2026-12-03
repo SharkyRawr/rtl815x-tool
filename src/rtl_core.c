@@ -55,10 +55,10 @@ bool rtl_is_adapter_usb_id(uint16_t vid, uint16_t pid) {
         {0x045e, 0x0927}, {0x045e, 0x0c5e}, {0x04e8, 0xa101}, {0x050d, 0x047a},
         {0x050d, 0x048a}, {0x056e, 0x4013}, {0x056e, 0x4017}, {0x056e, 0x9013},
         {0x065f, 0x3200}, {0x0781, 0xcffe}, {0x0930, 0x0416}, {0x0955, 0x09ff},
-        {0x0b05, 0x18d1}, {0x0b05, 0x1976}, {0x0b05, 0x1aed}, {0x0b05, 0x65f1},
+        {0x0b05, 0x18d1}, {0x0b05, 0x1976}, {0x0b05, 0x1aed}, {0x0b05, 0x1d91}, {0x0b05, 0x65f1},
         {0x0bda, 0x8050}, {0x0bda, 0x8052}, {0x0bda, 0x8053}, {0x0bda, 0x8056},
         {0x0bda, 0x8152}, {0x0bda, 0x8153}, {0x0bda, 0x8154}, {0x0bda, 0x8155},
-        {0x0bda, 0x8156}, {0x0df4, 0x0025}, {0x0f21, 0x8153}, {0x1025, 0x104e},
+        {0x0bda, 0x8156}, {0x0bda, 0x815a}, {0x0df4, 0x0025}, {0x0f21, 0x8153}, {0x1025, 0x104e},
         {0x1025, 0x184b}, {0x1025, 0x184c}, {0x103c, 0x8f77}, {0x13b1, 0x0041},
         {0x14ff, 0x1400}, {0x17aa, 0x6117}, {0x17ef, 0x304f}, {0x17ef, 0x3052},
         {0x17ef, 0x3054}, {0x17ef, 0x3057}, {0x17ef, 0x3062}, {0x17ef, 0x3065},
@@ -92,6 +92,12 @@ void rtl_read_version(rtl_dev_t *dev) {
     dev->revision_known = rtl_ocp_read_word(dev, MCU_TYPE_PLA, PLA_TCR1, &tcr1) == 0;
     dev->version_raw = tcr1 & VERSION_MASK;
     dev->version_info = lookup_version(tcr1);
+    if (dev->version_info->family == CHIP_RTL8159) {
+        uint32_t package;
+        /* Realtek accepts masked IDs 0x18/0x1a (QFN100) and 0x1c/0x1e (QFN68). */
+        dev->rtl8159_package_known = rtl_ocp_read_dword(dev, MCU_TYPE_PLA, PLA_PKG_DET, &package) == 0 &&
+                                     (package & 0x18) == 0x18;
+    }
 }
 
 static int open_usb_interface(rtl_dev_t *dev) {
@@ -131,6 +137,10 @@ int rtl_open_device(rtl_dev_t *dev) {
                     dev->version_raw, dev->vid, dev->pid);
         else
             fprintf(stderr, "Could not read the hardware revision for USB ID %04x:%04x.\n", dev->vid, dev->pid);
+        return -1;
+    }
+    if (dev->version_info->family == CHIP_RTL8159 && !dev->rtl8159_package_known) {
+        fprintf(stderr, "Unreadable or unsupported RTL8159 package for revision 0x%04x.\n", dev->version_raw);
         return -1;
     }
     return open_usb_interface(dev);
@@ -226,23 +236,10 @@ int rtl_find_devices(rtl_dev_t **out_devices, int *out_count) {
             }
 
             /* Extract Product / Vendor strings */
-            CFTypeRef prodRef = IORegistryEntryCreateCFProperty(service, CFSTR("USB Product Name"), kCFAllocatorDefault, 0);
-            if (!prodRef) prodRef = IORegistryEntryCreateCFProperty(service, CFSTR("kUSBProductString"), kCFAllocatorDefault, 0);
-            if (prodRef) {
-                if (CFGetTypeID(prodRef) == CFStringGetTypeID()) {
-                    CFStringGetCString((CFStringRef)prodRef, entry->product_name, sizeof(entry->product_name), kCFStringEncodingUTF8);
-                }
-                CFRelease(prodRef);
-            }
-
-            CFTypeRef vendRef = IORegistryEntryCreateCFProperty(service, CFSTR("USB Vendor Name"), kCFAllocatorDefault, 0);
-            if (!vendRef) vendRef = IORegistryEntryCreateCFProperty(service, CFSTR("kUSBVendorString"), kCFAllocatorDefault, 0);
-            if (vendRef) {
-                if (CFGetTypeID(vendRef) == CFStringGetTypeID()) {
-                    CFStringGetCString((CFStringRef)vendRef, entry->vendor_name, sizeof(entry->vendor_name), kCFStringEncodingUTF8);
-                }
-                CFRelease(vendRef);
-            }
+            if (!read_string_property(service, CFSTR("USB Product Name"), entry->product_name, sizeof(entry->product_name)))
+                read_string_property(service, CFSTR("kUSBProductString"), entry->product_name, sizeof(entry->product_name));
+            if (!read_string_property(service, CFSTR("USB Vendor Name"), entry->vendor_name, sizeof(entry->vendor_name)))
+                read_string_property(service, CFSTR("kUSBVendorString"), entry->vendor_name, sizeof(entry->vendor_name));
 
             /* Map BSD interface name (enX) */
             find_network_interface(service, entry);
@@ -447,8 +444,13 @@ static int issue_usb_command(rtl_dev_t *dev, uint16_t command, uint16_t flags) {
     return wait_usb_command(dev, command);
 }
 
+bool rtl_uses_indirect_usb(const rtl_dev_t *dev) {
+    return dev && dev->version_info && (dev->version_info->family == CHIP_RTL8157 ||
+                                        dev->version_info->family == CHIP_RTL8159);
+}
+
 int rtl_adv_read(rtl_dev_t *dev, uint16_t space, uint16_t addr, uint32_t *out) {
-    if (!out || !dev || !dev->version_info || dev->version_info->family != CHIP_RTL8157 ||
+    if (!out || !rtl_uses_indirect_usb(dev) ||
         (space != ADV_CMD_IP && space != ADV_CMD_BMU)) return -1;
     if (wait_usb_command(dev, USB_ADV_CMD) != 0 ||
         rtl_ocp_write_word(dev, MCU_TYPE_USB, USB_ADV_ADDR, addr) != 0 ||
@@ -457,7 +459,7 @@ int rtl_adv_read(rtl_dev_t *dev, uint16_t space, uint16_t addr, uint32_t *out) {
 }
 
 int rtl_adv_write(rtl_dev_t *dev, uint16_t space, uint16_t addr, uint32_t value) {
-    if (!dev || !dev->version_info || dev->version_info->family != CHIP_RTL8157 ||
+    if (!rtl_uses_indirect_usb(dev) ||
         (space != ADV_CMD_IP && space != ADV_CMD_BMU)) return -1;
     if (wait_usb_command(dev, USB_ADV_CMD) != 0 ||
         rtl_ocp_write_dword(dev, MCU_TYPE_USB, USB_ADV_DATA, value) != 0 ||
@@ -467,7 +469,7 @@ int rtl_adv_write(rtl_dev_t *dev, uint16_t space, uint16_t addr, uint32_t value)
 
 int rtl_ocp_reg_read(rtl_dev_t *dev, uint16_t addr, uint16_t *out) {
     if (!dev || !out) return -1;
-    if (dev->version_info && dev->version_info->family == CHIP_RTL8157) {
+    if (rtl_uses_indirect_usb(dev)) {
         if (wait_usb_command(dev, USB_TGPHY_CMD) != 0 ||
             rtl_ocp_write_word(dev, MCU_TYPE_USB, USB_TGPHY_ADDR, addr) != 0 ||
             issue_usb_command(dev, USB_TGPHY_CMD, 0) != 0) return -1;
@@ -479,7 +481,7 @@ int rtl_ocp_reg_read(rtl_dev_t *dev, uint16_t addr, uint16_t *out) {
 
 int rtl_ocp_reg_write(rtl_dev_t *dev, uint16_t addr, uint16_t data) {
     if (!dev) return -1;
-    if (dev->version_info && dev->version_info->family == CHIP_RTL8157) {
+    if (rtl_uses_indirect_usb(dev)) {
         if (wait_usb_command(dev, USB_TGPHY_CMD) != 0 ||
             rtl_ocp_write_word(dev, MCU_TYPE_USB, USB_TGPHY_DATA, data) != 0 ||
             rtl_ocp_write_word(dev, MCU_TYPE_USB, USB_TGPHY_ADDR, addr) != 0) return -1;

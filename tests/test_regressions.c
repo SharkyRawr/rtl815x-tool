@@ -36,7 +36,7 @@ static IOReturn request(void *self, IOUSBDevRequest *req) {
     }
     int bank = (req->wIndex & 0x100) ? 0 : 1;
     uint16_t address = req->wValue;
-    if (fixture.version_info && fixture.version_info->family == CHIP_RTL8157)
+    if (fixture.version_raw == 0x1030 || fixture.version_raw == 0x2020)
         assert(bank != PLA || (address != 0xe86c && (address & 0xf000) != 0xb000));
     if (bank == 0 && (address & 0xf000) == 0xb000) {
         bank = 2;
@@ -44,9 +44,11 @@ static IOReturn request(void *self, IOUSBDevRequest *req) {
     }
     if (bank == PHY && fixture.version_info) {
         uint32_t speed = fixture.version_info->max_speed_mbps;
-        assert(speed >= 1000 || (address != 0xa410 && address != 0xa414 &&
+        assert(speed != 100 || (address != 0xa410 && address != 0xa414 &&
                                  address != 0xa5d0 && address != 0xa430));
-        assert(speed >= 2500 || (address != 0xa6d4 && address != 0xa6d0 && address != 0xa5d4));
+        assert(speed >= 2500 || fixture.version_info->family == CHIP_RTL8156A || address != 0xa5d4);
+        assert(speed >= 2500 || fixture.version_raw == 0x7420 ||
+               (address != 0xa6d4 && address != 0xa6d0 && address != 0xa6ec));
     }
     if (bank == PHY && address == 0xa41c && req->bmRequestType == 0xc0) {
         assert((mmd_ctrl == 0x4007 || (mmd_ctrl == 0x4003 && mmd_reg == 20)) && mmd_reg < 64);
@@ -268,12 +270,12 @@ static int eee_off(rtl_dev_t *dev) { return rtl_eee_set(dev, false); }
 static int eee_on(rtl_dev_t *dev) { return rtl_eee_set(dev, true); }
 static int power_off(rtl_dev_t *dev) { return rtl_power_set_no_sleep(dev, true); }
 static int power_on(rtl_dev_t *dev) { return rtl_power_set_no_sleep(dev, false); }
-static int led_default(rtl_dev_t *dev) { return rtl_led_set_mode(dev, "default"); }
+static int led_reference(rtl_dev_t *dev) { return rtl_led_set_mode(dev, "reference"); }
 static int raw_write(rtl_dev_t *dev) { return cmd_reg_write(dev, "pla", "c000", "1234", "16"); }
 
 static void test_mutation_failures(void (*reset)(void)) {
     int (*operations[])(rtl_dev_t *) = {eee_off, eee_on, power_off, power_on,
-        led_default, rtl_tally_reset, rtl_diag_restart_an, raw_write};
+        led_reference, rtl_tally_reset, rtl_diag_restart_an, raw_write};
     for (size_t i = 0; i < sizeof(operations)/sizeof(*operations); i++) {
         reset();
         capture_start();
@@ -313,6 +315,7 @@ static void test_status_identity(void) {
     assert(strstr(output, "USB Bus Speed    : dont know"));
     assert(strstr(output, "Hardware MAC     : dont know"));
     assert(strstr(output, "Revision Code    : dont know"));
+    assert(strstr(output, "(vendor: dont know, product: dont know)"));
     probe_revision(0x7410);
     strcpy(fixture.driver, "example.dext.Ethernet");
     fail_at = 1;
@@ -379,7 +382,7 @@ static void test_diagnostic_reports(void) {
 
     char *led[] = {"test", "led", "status", NULL};
     char *set[] = {"test", "led", "set", NULL, NULL};
-    const char *modes[] = {"default", "link-only", "activity-only", "off", "0xbeef"};
+    const char *modes[] = {"reference", "link-only", "activity-only", "off", "0xbeef"};
     for (size_t i = 0; i < sizeof(modes)/sizeof(*modes); i++) {
         set[3] = (char *)modes[i];
         assert(cli(4, set) == 0 && cli(3, led) == 0);
@@ -388,6 +391,10 @@ static void test_diagnostic_reports(void) {
         assert(strstr(output, expected));
     }
     assert(strstr(output, "0xbeef"));
+    transfers = 0;
+    set[3] = "default";
+    assert(cli(4, set) != 0 && cli(3, set) != 0 && !transfers);
+    assert(get_word(PLA, 0xdd90) == 0xbeef);
 
     char *power[] = {"test", "power", "default", NULL};
     assert(cli(3, power) == 0 && strstr(output, "U1/U2 Enabled"));
@@ -470,16 +477,24 @@ static void test_chipset_matrix(void) {
         rtl_chip_family_t family;
         unsigned speed;
     } cases[] = {
-        {0x4c00, CHIP_RTL8152B, 100}, {0x4c10, CHIP_RTL8152B, 100},
+        {0x4800, CHIP_RTL8152B, 100}, {0x4c00, CHIP_RTL8152B, 100}, {0x4c10, CHIP_RTL8152B, 100},
         {0x5c00, CHIP_RTL8153A, 1000}, {0x5c10, CHIP_RTL8153A, 1000},
         {0x5c20, CHIP_RTL8153A, 1000}, {0x5c30, CHIP_RTL8153A, 1000},
         {0x6000, CHIP_RTL8153B, 1000}, {0x6010, CHIP_RTL8153B, 1000},
         {0x6400, CHIP_RTL8153C, 1000},
         {0x7020, CHIP_RTL8156A, 2500}, {0x7030, CHIP_RTL8156A, 2500},
-        {0x7050, CHIP_RTL8156A, 2500}, {0x7060, CHIP_RTL8156A, 2500},
-        {0x7070, CHIP_RTL8156A, 2500},
         {0x7400, CHIP_RTL8156B, 2500}, {0x7410, CHIP_RTL8156B, 2500},
-        {0x1030, CHIP_RTL8157, 5000}
+        {0x7420, CHIP_RTL8156B, 1000}, {0x1030, CHIP_RTL8157, 5000},
+        {0x2020, CHIP_RTL8159, 10000}
+    };
+    static const struct {
+        unsigned speed;
+        uint16_t pid, link_status;
+        const char *description;
+    } links[] = {
+        {100, PID_RTL8152, 0x000b, "100 Mbps"}, {1000, PID_RTL8153, 0x0013, "1.0 Gbps"},
+        {2500, PID_RTL8156, 0x0403, "2.5 Gbps"}, {5000, PID_RTL8157, 0x1003, "5.0 Gbps"},
+        {10000, 0x815a, 0x4003, "10 Gbps"},
     };
     char *status[] = {"test", "status", NULL};
     char *phy[] = {"test", "phy", NULL};
@@ -489,60 +504,69 @@ static void test_chipset_matrix(void) {
     char *stats[] = {"test", "stats", "--json", NULL};
     for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
         reset_fixture();
+        put_word(PLA, 0xdc48, 0x18);
         probe_revision(cases[i].code | 0x8007);
         unsigned speed = cases[i].speed;
         fixture.vid = REALTEK_VID;
-        fixture.pid = speed == 100 ? PID_RTL8152 : speed == 1000 ? PID_RTL8153 :
-                      speed == 2500 ? PID_RTL8156 : PID_RTL8157;
+        size_t link = 0;
+        while (link < sizeof(links) / sizeof(*links) && links[link].speed != speed) link++;
+        assert(link < sizeof(links) / sizeof(*links));
+        fixture.pid = links[link].pid;
         assert(fixture.version_raw == cases[i].code && fixture.version_info->family == cases[i].family);
         assert(fixture.version_info->max_speed_mbps == speed);
-        put_word(PLA, 0xe908, speed == 100 ? 0xb : speed == 1000 ? 0x13 : speed == 2500 ? 0x403 : 0x1003);
+        put_word(PLA, 0xe908, links[link].link_status);
         assert(cli(2, status) == 0);
         const char *negotiated = strstr(output, "Negotiated Speed");
-        assert(negotiated && strstr(negotiated, speed == 100 ? "100 Mbps" : speed == 1000 ? "1.0 Gbps" :
-                                    speed == 2500 ? "2.5 Gbps" : "5.0 Gbps"));
+        assert(negotiated && strstr(negotiated, links[link].description));
         assert(cli(2, phy) == 0);
         assert((strstr(output, "1000BASE-T Full") != NULL) == (speed >= 1000));
         assert((strstr(output, "2.5GBASE-T Full") != NULL) == (speed >= 2500));
         assert((strstr(output, "   5GBASE-T Full") != NULL) == (speed >= 5000));
+        assert((strstr(output, "10GBASE-T Full") != NULL) == (speed == 10000));
         eee[2] = "enable";
         assert(cli(3, eee) == 0 && (get_word(PLA, 0xe040) & 3) == 3);
         eee[2] = "status";
         assert(cli(3, eee) == 0);
         assert((strstr(output, "1000BASE-T EEE") != NULL) == (speed >= 1000));
-        assert((strstr(output, "2.5GBASE-T EEE") != NULL) == (speed >= 2500));
+        assert((strstr(output, "2.5GBASE-T EEE") != NULL) == (speed >= 2500 || cases[i].code == 0x7420));
         assert((strstr(output, "   5GBASE-T EEE") != NULL) == (speed >= 5000));
         assert(cli(3, stats) == 0 && strstr(output, fixture.version_info->name));
         char revision_field[32];
         snprintf(revision_field, sizeof(revision_field), "\"revision_code\": \"0x%04x\"", cases[i].code);
         assert(strstr(output, revision_field));
-        led[3] = "default";
-        assert(cli(4, led) == 0);
-        if (speed >= 2500) {
-            assert(get_word(PLA, 0xdd8a) == 0x0220 && get_word(PLA, 0xdd8c) == 0x0208);
-            assert(get_word(PLA, 0xdd8e) == (speed == 5000 ? 0x0203 : 0x0202));
-            assert(get_word(PLA, 0xdd90) == (speed == 5000 ? 0x0280 : 0x0201));
-        } else {
-            uint16_t packed = cases[i].family == CHIP_RTL8153C ? 0x0ca9 : speed == 100 ? 0x83 : 0x87;
-            assert(get_word(PLA, 0xdd90) == packed);
-        }
-        led[3] = "link-only";
         transfers = 0;
-        if (cases[i].family == CHIP_RTL8156A || cases[i].family == CHIP_RTL8157 ||
-            cases[i].family == CHIP_RTL8153C) {
+        if (cases[i].family == CHIP_RTL8159) {
+            led[3] = "0x1234";
             assert(cli(4, led) != 0 && transfers == 0);
         } else {
-            put_word(PLA, 0xdd90, 0x1000);
+            led[3] = "reference";
             assert(cli(4, led) == 0);
-            uint16_t link = speed == 2500 ? 0x002b : speed == 1000 ? 7 : 3;
-            assert(get_word(PLA, 0xdd90) == (0x1000 | link));
+            if (cases[i].family == CHIP_RTL8156A || cases[i].family == CHIP_RTL8156B || cases[i].family == CHIP_RTL8157) {
+                assert(get_word(PLA, 0xdd8a) == 0x0220 && get_word(PLA, 0xdd8c) == 0x0208);
+                assert(get_word(PLA, 0xdd8e) == (speed == 5000 ? 0x0203 : 0x0202));
+                assert(get_word(PLA, 0xdd90) == (speed == 5000 ? 0x0280 : 0x0201));
+            } else {
+                uint16_t packed = cases[i].family == CHIP_RTL8153C ? 0x0ca9 : speed == 100 ? 0x83 : 0x87;
+                assert(get_word(PLA, 0xdd90) == packed);
+            }
+            led[3] = "link-only";
+            transfers = 0;
+            if (cases[i].family == CHIP_RTL8156A || cases[i].family == CHIP_RTL8157 ||
+                cases[i].family == CHIP_RTL8153C) {
+                assert(cli(4, led) != 0 && transfers == 0);
+            } else {
+                put_word(PLA, 0xdd90, 0x1000);
+                assert(cli(4, led) == 0);
+                uint16_t link = cases[i].family == CHIP_RTL8156B ? 0x002b : speed == 1000 ? 7 : 3;
+                assert(get_word(PLA, 0xdd90) == (0x1000 | link));
+            }
         }
         put_word(USB, 0xd496, 0xbeef);
         put_word(USB, 0xb460, 0xf000);
         assert(cli(3, power) == 0);
         if (speed == 100) assert(get_word(PHY, 0x2010) == 0x8310);
         if (speed == 1000 || speed == 2500) {
-            bool u2p3 = speed == 2500 || cases[i].code == 0x5c20 || cases[i].code == 0x5c30;
+            bool u2p3 = cases[i].family == CHIP_RTL8156B || speed == 2500 || cases[i].code == 0x5c20 || cases[i].code == 0x5c30;
             assert(get_word(USB, 0xb460) == (0xf000 | u2p3));
             if (cases[i].family == CHIP_RTL8153A) {
                 assert(get_word(USB, 0xd490) == 0xffff && get_word(USB, 0xd494) == 0xffff);
@@ -550,7 +574,7 @@ static void test_chipset_matrix(void) {
             } else assert(get_word(USB, 0xcfd8) == 1);
         }
     }
-    const uint16_t unverified[] = {0x7040, 0x7440, 0x7770};
+    const uint16_t unverified[] = {0x7010, 0x7040, 0x7440, 0x7770};
     char *raw[] = {"test", "reg", "write", "pla", "c000", "abcd", NULL};
     for (size_t i = 0; i < sizeof(unverified) / sizeof(*unverified); i++) {
         reset_fixture();
@@ -563,7 +587,97 @@ static void test_chipset_matrix(void) {
     assert(cli(6, raw) != 0 && transfers == 0);
     assert(rtl_is_adapter_usb_id(0x17ef, 0x3082) && rtl_is_adapter_usb_id(0x413c, 0xb097));
     assert(rtl_is_adapter_usb_id(0x0bda, 0x8052) && rtl_is_adapter_usb_id(0x0bda, 0x8056));
-    assert(!rtl_is_adapter_usb_id(0x1234, 0x8156) && !rtl_is_adapter_usb_id(0x0bda, 0x815a));
+    assert(rtl_is_adapter_usb_id(0x0bda, 0x815a) && rtl_is_adapter_usb_id(0x0b05, 0x1d91));
+    assert(!rtl_is_adapter_usb_id(0x1234, 0x8156) && !rtl_is_adapter_usb_id(0x0bda, 0x1d91));
+}
+
+static void test_windows_family_matches(void) {
+    char *status[] = {"test", "status", NULL};
+    char *stats[] = {"test", "stats", "--json", NULL};
+    char *eee[] = {"test", "eee", "enable", NULL};
+    char *phy[] = {"test", "phy", NULL};
+    char *led[] = {"test", "led", "0x1234", NULL};
+    for (uint16_t code = 0x7050; code <= 0x7070; code += 0x10) {
+        reset_fixture();
+        probe_revision(code);
+        assert(fixture.version_info->family == CHIP_RTL8156A && fixture.version_info->max_speed_mbps == 0);
+        char expected[40];
+        snprintf(expected, sizeof(expected), "0x%04x (dont know)", code);
+        assert(cli(2, status) == 0 && strstr(output, expected) && strstr(output, "2.5 Gbps"));
+        assert(cli(3, stats) == 0 && strstr(output, "\"chip\": \"RTL8156A\"") &&
+               strstr(output, "\"revision\": \"dont know\""));
+        put_word(PHY, 0xa412, 0x1234);
+        put_word(PHY, 0xa414, 0x5678);
+        put_word(PHY, 0xa5d4, 0x9abc);
+        put_word(PHY, 0xa5d6, 0xdef0);
+        transfers = 0;
+        assert(cli(2, phy) == 0 && strstr(output, "speed capabilities unconfirmed") &&
+               strstr(output, "MII_CTRL1000=0x1234 MII_STAT1000=0x5678") &&
+               strstr(output, "OCP_10GBT_CTRL=0x9abc OCP_10GBT_STAT=0xdef0") &&
+               !strstr(output, "2.5GBASE-T Full") && !strstr(output, "1000BASE-T Full"));
+        /* The last four transfers read the optional words on the same OCP page. */
+        int first_raw = transfers - 3;
+        const char *fields[] = {"MII_CTRL1000", "MII_STAT1000", "OCP_10GBT_CTRL", "OCP_10GBT_STAT"};
+        const char *values[] = {"0x1234", "0x5678", "0x9abc", "0xdef0"};
+        for (int failed = 0; failed < 4; failed++) {
+            transfers = 0;
+            fail_at = first_raw + failed;
+            assert(cli(2, phy) == 0 && strstr(output, "100BASE-TX Full"));
+            for (int field = 0; field < 4; field++) {
+                snprintf(expected, sizeof(expected), "%s=%s", fields[field],
+                         field == failed ? "dont know" : values[field]);
+                assert(strstr(output, expected));
+            }
+        }
+        transfers = 0;
+        fail_at = first_raw + 2;
+        short_at = first_raw + 3;
+        assert(cli(2, phy) == 0 && strstr(output, "OCP_10GBT_CTRL=dont know OCP_10GBT_STAT=dont know"));
+        transfers = 0;
+        fail_at = first_raw - 1;
+        short_at = 0;
+        assert(cli(2, phy) != 0);
+        fail_at = 0;
+        const uint16_t conflicting_speeds[] = {0x1008, 0x4004};
+        for (size_t i = 0; i < sizeof(conflicting_speeds) / sizeof(*conflicting_speeds); i++) {
+            put_word(PLA, 0xe908, PHY_STAT_LINK | conflicting_speeds[i]);
+            assert(cli(2, status) == 0 && strstr(output, "Negotiated Speed : \033[1;36mdont know"));
+        }
+        assert(cli(2, eee) == 0 && !strstr(output, "2.5GBASE-T EEE"));
+        transfers = 0;
+        assert(cli(3, eee) != 0 && cli(2, led) != 0 && cli(3, led) != 0 && transfers == 0);
+    }
+}
+
+static void test_8159(void) {
+    char *phy[] = {"test", "phy", NULL};
+    char *eee[] = {"test", "eee", "enable", NULL};
+    reset_fixture();
+    for (uint16_t package = 0; package < 32; package += 2) {
+        put_word(PLA, 0xdc48, 0xffe1 | package);
+        probe_revision(0x2020);
+        assert(fixture.version_info->family == CHIP_RTL8159);
+        if (package < 0x18)
+            assert(cli(2, phy) != 0 && strstr(output, "unsupported RTL8159 package") && !transfers);
+        else
+            assert(cli(2, phy) == 0);
+    }
+    transfers = 0;
+    short_at = 2;
+    probe_revision(0x2020);
+    assert(cli(3, eee) != 0 && !transfers);
+    short_at = 0;
+    probe_revision(0x2020);
+    put_word(PHY, 0xa5d4, 0x1000);
+    put_word(PHY, 0xa5d6, 0x0800);
+    assert(cli(2, phy) == 0 && strstr(output, "10GBASE-T Full         | Yes              | Yes"));
+    put_word(PHY, 0xa5c4, 0x0008);
+    put_word(PHY, 0xa5d0, 0x0080);
+    put_word(PHY, 0xa5d2, 0x0008);
+    assert(cli(3, eee) == 0 && get_word(PHY, 0xa5d0) == 0x0088 && get_word(PHY, 0xa6d4) == 3);
+    assert(cli(2, eee) == 0 && strstr(output, "10GBASE-T EEE          | Yes              | Yes"));
+    eee[2] = "disable";
+    assert(cli(3, eee) == 0 && get_word(PHY, 0xa5d0) == 0x0080 && get_word(PHY, 0xa6d4) == 0);
 }
 
 static void test_eee_registers(void) {
@@ -617,7 +731,7 @@ static void test_8157(void) {
     char *power[] = {"test", "power", "no-sleep", NULL};
     char *stats[] = {"test", "stats", "--json", NULL};
     char *watch[] = {"test", "watch", NULL};
-    assert(cli(2, list) == 0 && strstr(output, "RTL8157 | Revision: 0x1030"));
+    assert(cli(2, list) == 0 && strstr(output, "RTL8157 | Revision: 0x1030") && strstr(output, "| dont know\n"));
     put_word(PLA, 0xc016, 9018);
     assert(cli(2, status) == 0 && strstr(output, "5.0 Gbps") && strstr(output, "9018 bytes"));
     put_word(PHY, 0xa5d4, 0x0100);
@@ -647,11 +761,11 @@ static void test_8157(void) {
     put_word(IP, 0xc2c2, 0xa000);
     assert(cli(3, power) == 0 && get_word(USB, 0xcfd8) == 0x8000 && get_word(IP, 0xc2c2) == 0x8000);
     power[2] = "default";
-    assert(cli(3, power) == 0 && get_word(USB, 0xcfd8) == 0x8001 && get_word(IP, 0xc2c2) == 0xa000);
+    assert(cli(3, power) == 0 && get_word(USB, 0xcfd8) == 0x8001 && get_word(IP, 0xc2c2) == 0x8000);
     fixture.usb_bps = 480000000;
-    assert(cli(3, power) == 0 && get_word(USB, 0xcfd8) == 0x8000);
+    assert(cli(3, power) == 0 && get_word(USB, 0xcfd8) == 0x8001);
     power[2] = "status";
-    assert(cli(3, power) == 0 && strstr(output, "U2 to P3 (IP 0xc2c0): Enabled") && strstr(output, "UPS (USB 0xd80a): Enabled"));
+    assert(cli(3, power) == 0 && strstr(output, "U2 to P3 (IP 0xc2c0): Disabled") && strstr(output, "UPS (USB 0xd80a): Enabled"));
 
     put_word(PLA, 0xe890, 1234);
     put_word(PLA, 0xe89c, 0xcafe);
@@ -660,7 +774,7 @@ static void test_8157(void) {
     stats[2] = "--reset";
     assert(cli(3, stats) == 0 && get_word(PLA, 0xe800) == 0x8001 && get_word(PLA, 0xe89c) == 0xcafe);
     stop_after = 2;
-    assert(cli(2, watch) == 0 && strstr(output, "RTL8157") && strstr(output, "UP"));
+    assert(cli(2, watch) == 0 && strstr(output, "RTL8157 (en-test, dont know)") && strstr(output, "UP"));
 
     char *raw[] = {"test", "reg", "write", "bmu", "0x2300", "0x11223344", NULL};
     assert(cli(6, raw) == 0 && get_word(BMU, 0x2300) == 0x3344);
@@ -703,8 +817,11 @@ static void test_8157_busy(void) {
 
 int main(void) {
     char *help[] = {"test", "--help", NULL};
-    assert(cli(2, help) == 0 && strstr(output, "v1.0.5"));
+    assert(cli(2, help) == 0 && strstr(output, "v1.0.6"));
+    assert(strstr(output, "reference") && strstr(output, "led set default is refused"));
     test_chipset_matrix();
+    test_windows_family_matches();
+    test_8159();
     test_eee_registers();
     test_8157();
     test_8157_busy();

@@ -183,7 +183,8 @@ int rtl_tally_watch(rtl_dev_t *dev, double interval_sec) {
         printf("=================================================================\n");
         printf(" Realtek Live Hardware Monitor [Update: %.1fs | %s]\n", interval_sec, timestr);
         printf(" Device: %s (%s, %s) | Link: %s\n",
-               dev->version_info->name, dev->bsd_name, dev->product_name,
+               dev->version_info->name, dev->bsd_name,
+               dev->product_name[0] ? dev->product_name : "dont know",
                link_up ? "\033[1;32mUP\033[0m" : "\033[1;31mDOWN\033[0m");
         printf("=================================================================\n");
         printf("  Metric                  | Cumulative Total   | Current Rate / Delta\n");

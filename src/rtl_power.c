@@ -25,7 +25,7 @@ int rtl_power_print_status(rtl_dev_t *dev) {
         if (rtl_ocp_read_word(dev, MCU_TYPE_USB, USB_LPM_CONFIG, &lpm) != 0) return -1;
         printf("  USB U1/U2 (USB 0x%04x): %s\n", USB_LPM_CONFIG, state(lpm & LPM_U1U2_EN));
     }
-    if (family == CHIP_RTL8157) {
+    if (rtl_uses_indirect_usb(dev)) {
         uint16_t power_cut;
         uint32_t u2p3;
         if (rtl_adv_read(dev, ADV_CMD_IP, IP_U2P3_CTRL, &u2p3) != 0 ||
@@ -52,16 +52,16 @@ int rtl_power_set_no_sleep(rtl_dev_t *dev, bool disable_sleep) {
         return 0;
     }
 
-    bool needs_speed = family != CHIP_RTL8153A && family != CHIP_RTL8153C;
+    bool rtl8156 = family == CHIP_RTL8156A || family == CHIP_RTL8156B;
+    bool needs_speed = family == CHIP_RTL8153B || rtl8156;
     if (!disable_sleep && needs_speed && !dev->usb_bps) {
         fprintf(stderr, "Cannot select the default U1/U2 setting: USB speed unknown.\n");
         return -1;
     }
     bool u1u2 = !disable_sleep && (!needs_speed || dev->usb_bps >= 5000000000LL);
-    /* Defaults follow the per-revision rtl815*_up routines in Realtek r8152. */
-    bool u2p3 = !disable_sleep && family != CHIP_RTL8153B && family != CHIP_RTL8153C &&
-                dev->version_raw != 0x5c00 && dev->version_raw != 0x5c10;
-    if (family == CHIP_RTL8157) {
+    /* r8157_init/r8159_init clear U2P3, and rtl8157_up only restores U1/U2. */
+    bool u2p3 = !disable_sleep && (rtl8156 || dev->version_raw == 0x5c20 || dev->version_raw == 0x5c30);
+    if (rtl_uses_indirect_usb(dev)) {
         uint32_t value;
         if (rtl_adv_read(dev, ADV_CMD_IP, IP_U2P3_CTRL, &value) != 0 ||
             rtl_adv_write(dev, ADV_CMD_IP, IP_U2P3_CTRL,

@@ -14,7 +14,7 @@
 #include "rtl_led.h"
 
 static void print_usage(const char *progname) {
-    printf("Realtek RTL8156 / RTL8157 / RTL815x macOS Diagnostics & Control CLI (v1.0.5)\n\n");
+    printf("Realtek RTL8156 / RTL8157 / RTL815x macOS Diagnostics & Control CLI (v1.0.6)\n\n");
     printf("Usage:\n");
     printf("  %s [options] <command> [arguments]\n\n", progname);
     printf("Commands:\n");
@@ -26,11 +26,12 @@ static void print_usage(const char *progname) {
     printf("  phy [--restart-an]          Detailed MII/PHY register dump and auto-negotiation matrix\n");
     printf("  eee [status|disable|enable] Inspect or toggle Energy Efficient Ethernet\n");
     printf("  power [status|no-sleep|default] Inspect power controls and configure link power saving\n");
-    printf("  led [status|set <mode>]     Read LED selectors or apply a preset or raw selector\n");
+    printf("  led [status|set <mode>]     Read selectors or set reference, a supported preset, or 0x<word>\n");
+    printf("                              led set default is refused because board defaults are unknown\n");
     printf("  reg read <mcu> <addr>       Directly read register (pla | usb | phy | ip | bmu)\n");
     printf("  reg write <mcu> <addr> <val> [size] Directly write register (size: 8, 16, 32)\n");
     printf("  reg dump <mcu> <addr> <cnt> Hexdump a range of registers\n\n");
-    printf("  RTL8157 IP and BMU registers are 32-bit. PHY registers are 16-bit.\n\n");
+    printf("  RTL8157/RTL8159 IP and BMU registers are 32-bit. PHY registers are 16-bit.\n\n");
     printf("Device Selection Options:\n");
     printf("  -i <interface>              Select adapter by macOS BSD interface name (e.g., -i en12)\n");
     printf("  -d <index>                  Select adapter by device index (0, 1, ...)\n");
@@ -54,7 +55,7 @@ static void cmd_list(rtl_dev_t *devices, int count) {
         printf(" | MAC: %s | %s | %s\n",
                devices[i].mac_address[0] ? devices[i].mac_address : "dont know",
                devices[i].usb_speed[0] ? devices[i].usb_speed : "dont know",
-               devices[i].product_name);
+               devices[i].product_name[0] ? devices[i].product_name : "dont know");
     }
     printf("-----------------------------------------------------------------\n\n");
 }
@@ -67,8 +68,8 @@ static int parse_space(rtl_dev_t *dev, const char *name, enum reg_space *space) 
     for (size_t i = 0; i < sizeof(reg_names) / sizeof(*reg_names); i++) {
         if (name && strcasecmp(name, reg_names[i]) == 0) {
             *space = (enum reg_space)i;
-            if ((i == REG_IP || i == REG_BMU) && dev->version_info->family != CHIP_RTL8157) {
-                fprintf(stderr, "The %s register space requires an RTL8157.\n", name);
+            if ((i == REG_IP || i == REG_BMU) && !rtl_uses_indirect_usb(dev)) {
+                fprintf(stderr, "The %s register space requires an RTL8157 or RTL8159.\n", name);
                 return -1;
             }
             return 0;
@@ -357,7 +358,7 @@ int main(int argc, char *argv[]) {
     } else if (strcasecmp(command, "led") == 0) {
         const char *sub = (optind + 1 < argc) ? argv[optind + 1] : "status";
         if (strcasecmp(sub, "set") == 0) {
-            const char *mode = (optind + 2 < argc) ? argv[optind + 2] : "default";
+            const char *mode = (optind + 2 < argc) ? argv[optind + 2] : NULL;
             result = rtl_led_set_mode(target, mode);
         } else if (optind + 1 < argc && strcasecmp(sub, "status") != 0) {
             result = rtl_led_set_mode(target, sub);

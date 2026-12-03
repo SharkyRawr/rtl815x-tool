@@ -17,6 +17,7 @@ typedef struct {
     uint16_t version_raw;
     const rtl_version_info_t *version_info;
     bool revision_known;
+    bool rtl8159_package_known;
     char mac_address[18];
     char driver[256];
     char bsd_name[32];
@@ -51,7 +52,9 @@ int rtl_ocp_write_dword(rtl_dev_t *dev, uint16_t type, uint16_t index, uint32_t 
 int rtl_ocp_write_word(rtl_dev_t *dev, uint16_t type, uint16_t index, uint16_t data);
 int rtl_ocp_write_byte(rtl_dev_t *dev, uint16_t type, uint16_t index, uint8_t data);
 
-/* RTL8157 indirect IP and BMU register access */
+bool rtl_uses_indirect_usb(const rtl_dev_t *dev);
+
+/* RTL8157/RTL8159 indirect IP and BMU register access */
 int rtl_adv_read(rtl_dev_t *dev, uint16_t space, uint16_t addr, uint32_t *out);
 int rtl_adv_write(rtl_dev_t *dev, uint16_t space, uint16_t addr, uint32_t value);
 
